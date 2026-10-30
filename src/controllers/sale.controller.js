@@ -3,14 +3,14 @@ import { prisma } from '../config/prisma.js';
 import { ApiError } from '../utils/ApiError.js';
 import { tenantIdOf, isOwner, hasPermission } from '../utils/tenant.js';
 import {
-  todayKey, dayStart, toDbDate, addDays, followupStatus, followupDue, statusFromActivities, nextActivityDue,
+  todayKey, dayStart, toDbDate, addDays, followupStatus, followupDue, nextActivityDue,
 } from '../utils/activities.js';
 
 // Sales (PHASE-1-ACTIVITIES.md). A sale is one opportunity with a customer,
 // or with a prospect — a Partner business card — until the user marks the
 // sale won (winSale) or converts the card (convertPartnerToCustomer); both
-// confirm the customer's details first. Its activities are the steps; with
-// activities, the sale's status follows them (saleRules).
+// confirm the customer's details first. Its activities are the steps; the
+// sale's status is set by hand, separately from them (saleRules).
 //
 // Everyone with the 'sales' permission sees the whole team (A2), but a
 // sub-user may only create or change their own sales. The owner can act for
@@ -68,22 +68,16 @@ function assertCanEdit(user, sale) {
 }
 
 // The sale-level status rules, given the sale's activities after the change:
-// - With activities, the status follows them (statusFromActivities) unless
-//   the sale is Cancelled. Choosing Completed by hand marks every activity
-//   Done, so the two never disagree.
+// - The status is chosen by hand; activities never change it, and it never
+//   changes the activities.
 // - Follow-up needs a due date, or it could never show as overdue. Without
 //   one, it takes the earliest due date of the unfinished activities.
 // - Completed stamps completedAt; leaving Completed clears it.
-// Returns the sale columns to write, and the activities (possibly all set
-// to Done).
+// Returns the sale columns to write, and the activities.
 function saleRules(body, existing, activities) {
   const data = {};
-  let list = activities;
-  let status = body.status ?? existing?.status ?? 'New';
-  if (list.length && status !== 'Cancelled') {
-    if (body.status === 'Completed') list = list.map((a) => ({ ...a, status: 'Done' }));
-    status = statusFromActivities(list);
-  }
+  const list = activities;
+  const status = body.status ?? existing?.status ?? 'New';
   data.status = status;
 
   const ownDue = body.dueDate !== undefined ? body.dueDate : dateOf(existing?.dueDate);
@@ -401,7 +395,7 @@ export async function listActivities(req, res) {
 }
 
 // Quick change of one activity (status, date, person) — by the sale's
-// officer, the person in charge, or the owner. Re-applies the sale rules.
+// officer, the person in charge, or the owner. The sale's status is left as is.
 export async function updateActivity(req, res) {
   const tenantId = tenantIdOf(req.user);
   const act = await prisma.activity.findFirst({ where: { id: req.params.id, ownerId: tenantId }, include: { sale: { include: { activities: true } } } });
@@ -442,7 +436,8 @@ export async function winSale(req, res) {
     .sort((a, b) => a.position - b.position)
     .map((a) => ({ ...a, dueDate: dateOf(a.dueDate) }));
   const won = list.find((a) => a.type === 'Deal Won');
-  if (!won) list.push({ type: 'Deal Won', status: 'Done', title: null, dueDate: todayKey(), assigneeId: req.user.id });
+  if (won) won.status = 'Done';
+  else list.push({ type: 'Deal Won', status: 'Done', title: null, dueDate: todayKey(), assigneeId: req.user.id });
   const rules = saleRules({ status: 'Completed' }, existing, list);
 
   const { sale, conversion } = await prisma.$transaction(async (tx) => {
@@ -477,8 +472,9 @@ export async function convertPartnerToCustomer(req, res) {
 const monthKey = (d) => new Date(d.getTime() + 7 * 3600 * 1000).toISOString().slice(0, 7);
 
 // Cards: sales by status for the filters (date range = sale date). Chart:
-// deals won — Done "Deal Won" activities — counted by the month they were
-// done (date range = done date), for the same officer / customer.
+// deals won and lost — Done "Deal Won" / "Deal Lost" activities — counted by
+// the month they were done (date range = done date), for the same officer /
+// customer.
 export async function dashboard(req, res) {
   const tenantId = tenantIdOf(req.user);
   const { userId, customerId, from, to } = req.query;
@@ -488,7 +484,8 @@ export async function dashboard(req, res) {
     : null;
 
   const inRange = { ...who, ...(range ? { saleAt: range } : {}) };
-  const [byStatus, overdue, won, wonSales, lostSales] = await Promise.all([
+  const doneIn = (type) => ({ ownerId: tenantId, type, status: 'Done', doneAt: { not: null, ...(range || {}) }, sale: who });
+  const [byStatus, overdue, won, lost, wonSales, lostSales] = await Promise.all([
     prisma.sale.groupBy({ by: ['status'], where: inRange, _count: true }),
     // Overdue by the effective follow-up date (activities first), counted here.
     prisma.sale.findMany({
@@ -496,23 +493,27 @@ export async function dashboard(req, res) {
       select: { status: true, dueDate: true, activities: { select: { status: true, dueDate: true } } },
     }).then((list) => list.filter((s) => followupStatus(s) === 'Overdue').length),
     prisma.activity.findMany({
-      where: { ownerId: tenantId, type: 'Deal Won', status: 'Done', doneAt: { not: null, ...(range || {}) }, sale: who },
+      where: doneIn('Deal Won'),
       select: {
         doneAt: true,
         sale: { select: { id: true, customerId: true, partnerId: true, customer: INCLUDE.customer, partner: INCLUDE.partner, product: { select: { id: true, name: true } }, user: PERSON } },
       },
       orderBy: { doneAt: 'desc' },
     }),
+    prisma.activity.findMany({ where: doneIn('Deal Lost'), select: { doneAt: true } }),
     // Results of the sales counted on the cards (same saleAt range).
     prisma.sale.count({ where: { ...inRange, ...WON } }),
     prisma.sale.count({ where: { ...inRange, ...LOST } }),
   ]);
   const count = Object.fromEntries(byStatus.map((r) => [r.status, r._count]));
-  const months = {};
-  for (const a of won) {
-    const k = monthKey(a.doneAt);
-    months[k] = (months[k] || 0) + 1;
-  }
+  const byMonth = (list) => {
+    const months = {};
+    for (const a of list) {
+      const k = monthKey(a.doneAt);
+      months[k] = (months[k] || 0) + 1;
+    }
+    return months;
+  };
   res.json({
     success: true,
     data: {
@@ -526,7 +527,8 @@ export async function dashboard(req, res) {
         lost: lostSales,
         overdue,
       },
-      wonByMonth: months, // { 'YYYY-MM': count }
+      wonByMonth: byMonth(won), // { 'YYYY-MM': count }
+      lostByMonth: byMonth(lost),
       // The latest deals won, newest first: who bought what, when, and from whom.
       wins: won.slice(0, 10).map((a) => ({ wonAt: a.doneAt, ...a.sale })),
       winsTotal: won.length,

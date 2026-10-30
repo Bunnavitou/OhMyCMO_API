@@ -24,14 +24,6 @@ export const ACTIVITY_TYPES = {
 export const STATUSES = ['New', 'Follow-up', 'Completed', 'Cancelled'];
 export const ACTIVITY_STATUSES = ['New', 'In progress', 'Done'];
 
-// With activities, the sale's status follows them (§2): all New → New,
-// all Done → Completed, anything in between → Follow-up.
-export function statusFromActivities(activities) {
-  if (activities.every((a) => a.status === 'Done')) return 'Completed';
-  if (activities.every((a) => a.status === 'New')) return 'New';
-  return 'Follow-up';
-}
-
 // Earliest due date among activities not yet Done — the sale's due date
 // when it becomes Follow-up without one of its own. Dates as 'YYYY-MM-DD'.
 export function nextActivityDue(activities) {
