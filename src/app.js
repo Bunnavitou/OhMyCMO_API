@@ -32,9 +32,15 @@ export function createApp() {
   // ~280. Counted against the general budget that let one page view exhaust
   // it for everyone and start 429ing logins, so file bytes get their own
   // generous bucket and are skipped below.
+  //
+  // 3000 sounded generous but is ~11 Partners loads, and a user who reloads
+  // while hunting a card hits that in minutes — then every image 429s at once
+  // and the page looks like the pictures are gone. File bytes are immutable
+  // and now carry a long private Cache-Control, so a warm browser asks for
+  // almost none of this; the budget only has to cover cold loads.
   const fileLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
-    max: env.isProd ? 3000 : 10000,
+    max: env.isProd ? 20000 : 50000,
     standardHeaders: true,
     legacyHeaders: false,
   });

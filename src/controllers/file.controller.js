@@ -96,6 +96,14 @@ export async function downloadFile(req, res) {
     'Content-Disposition',
     `inline; filename="${encodeURIComponent(f.name)}"`,
   );
+  // These bytes never change: the id addresses one upload, and replacing an
+  // image writes a new File row with a new id. Without this, sendFile's
+  // `public, max-age=0` makes the browser revalidate every image on every
+  // visit — a Partners load is ~260 requests and 139MB, which exhausts the
+  // file rate limit after a handful of page views and blanks every card.
+  // `private` because the bytes are tenant-scoped and authenticated, so only
+  // the end user's own cache may hold them, never a shared one.
+  res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
   res.sendFile(path.resolve(onDisk));
 }
 
